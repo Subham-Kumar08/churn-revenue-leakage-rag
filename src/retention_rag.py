@@ -36,25 +36,25 @@ PLAYBOOKS: List[PlaybookDoc] = [
         title="0–6 Month Early-Tenure Concierge Onboarding",
         target_segment="New customers in their first 6 months (early tenure danger zone)",
         strategy=(
-            "Trigger a proactive Day-14 and Day-45 check-in call/SMS, verify modem/router speed setup, "
-            "and waive first-quarter service visit fees to build early trust."
+            "Trigger a proactive Day-14 and Day-45 check-in call/SMS, verify setup/first-value milestones, "
+            "and waive onboarding or service visit fees to build early trust."
         ),
         expected_lift="Cuts early-life 90-day churn by ~25%.",
     ),
     PlaybookDoc(
         playbook_id="pb_fiber_defense",
-        title="Fiber Optic Value & Competitor Defense Bundle",
-        target_segment="High-bill Fiber optic subscribers with MonthlyCharges >= $75",
+        title="High-ARPU Value & Competitor Defense Bundle",
+        target_segment="High-bill subscribers (MonthlyCharges >= $75) or Fiber optic tier",
         strategy=(
-            "Address fiber price sensitivity by bundling free speed-tier stability monitoring or a loyalty credit "
+            "Address price sensitivity by bundling free speed/priority stability monitoring or a loyalty credit "
             "($10/mo for 6 months) rather than waiting for a cancellation call."
         ),
-        expected_lift="Retains high-ARPU fiber accounts with >3x ROI on discount cost.",
+        expected_lift="Retains high-ARPU accounts with >3x ROI on discount cost.",
     ),
     PlaybookDoc(
         playbook_id="pb_tech_security_bundle",
-        title="Zero-Cost Tech Support & Online Security Trial",
-        target_segment="Internet subscribers without TechSupport or OnlineSecurity add-ons",
+        title="Zero-Cost Tech Support & Security Add-On Trial",
+        target_segment="Subscribers without TechSupport or OnlineSecurity add-ons",
         strategy=(
             "Provide a complimentary 60-day trial of Tech Support + Online Security. Customers with 2+ active "
             "value-added services show significantly higher switching costs."
@@ -63,11 +63,11 @@ PLAYBOOKS: List[PlaybookDoc] = [
     ),
     PlaybookDoc(
         playbook_id="pb_autopay_incentive",
-        title="Electronic Check to Auto-Pay Migration Incentive",
-        target_segment="Electronic check manual-billing payers",
+        title="Manual Billing to Auto-Pay Migration Incentive",
+        target_segment="Electronic check or manual-billing payers",
         strategy=(
             "Eliminate manual payment friction and involuntary churn by offering a one-time $15 bill credit "
-            "for switching from Electronic check to Credit Card or Bank Auto-Pay."
+            "for switching from manual payment to Credit Card or Bank Auto-Pay."
         ),
         expected_lift="Reduces payment-failure and bill-shock churn by ~20%.",
     ),
@@ -76,7 +76,7 @@ PLAYBOOKS: List[PlaybookDoc] = [
         title="High-Bill Right-Sizing & Loyalty Credit",
         target_segment="High MonthlyCharges customers with low add-on utilization",
         strategy=(
-            "Run an automated bill audit to remove unused streaming add-ons or apply a targeted 10% loyalty "
+            "Run an automated bill audit to remove unused add-ons or apply a targeted 10% loyalty "
             "credit for 6 months before the customer shops competitors."
         ),
         expected_lift="Preserves net LTV while lowering monthly bill complaints.",
@@ -107,13 +107,18 @@ class RetentionRAG:
         return [(self.playbooks[i], float(round(scores[i], 4))) for i in ranked]
 
     def generate_action_plan(self, customer_row: pd.Series, drivers: List[str], top_k: int = 3) -> dict:
-        query = (
-            f"Contract {customer_row['Contract']} tenure {customer_row['tenure']} months "
-            f"InternetService {customer_row['InternetService']} TechSupport {customer_row['TechSupport']} "
-            f"OnlineSecurity {customer_row['OnlineSecurity']} PaymentMethod {customer_row['PaymentMethod']} "
-            f"MonthlyCharges {customer_row['MonthlyCharges']} " + " ".join(drivers)
-        )
-        hits = self.retrieve_playbooks(query, top_k=top_k)
+        query_parts = [
+            f"Segment {customer_row.get('segment_group', '')}",
+            f"Contract {customer_row.get('Contract', '')}",
+            f"tenure {customer_row.get('tenure', 0)} months",
+            f"InternetService {customer_row.get('InternetService', '')}",
+            f"TechSupport {customer_row.get('TechSupport', '')}",
+            f"OnlineSecurity {customer_row.get('OnlineSecurity', '')}",
+            f"PaymentMethod {customer_row.get('PaymentMethod', '')}",
+            f"MonthlyCharges {customer_row.get('MonthlyCharges', 0)}",
+            " ".join(drivers),
+        ]
+        hits = self.retrieve_playbooks(" ".join(query_parts), top_k=top_k)
 
         retrieved_meta = [
             {
@@ -126,6 +131,11 @@ class RetentionRAG:
             for pb, score in hits
         ]
 
+        cust_id = customer_row.get("customerID", "Customer")
+        prob = float(customer_row.get("churn_probability", 0.0))
+        mrr = float(customer_row.get("MonthlyCharges", 0.0))
+        tenure = int(float(customer_row.get("tenure", 0) or 0))
+
         if self.client is not None:
             pb_context = "\n".join(
                 f"- {m['title']} (sim={m['score']}): {m['strategy']} ({m['expected_lift']})"
@@ -133,9 +143,8 @@ class RetentionRAG:
             )
             prompt = (
                 "You are a Customer Retention Strategist.\n"
-                f"Customer ID: {customer_row['customerID']}\n"
-                f"Churn Probability: {customer_row['churn_probability']*100:.1f}% | "
-                f"Monthly Charge: ${customer_row['MonthlyCharges']:.2f} | Tenure: {int(customer_row['tenure'])} months\n"
+                f"Customer ID: {cust_id}\n"
+                f"Churn Probability: {prob*100:.1f}% | Monthly Revenue: ${mrr:.2f} | Tenure: {tenure} months\n"
                 f"Key Risk Drivers: {', '.join(drivers)}\n\n"
                 f"Retrieved Retention Playbooks:\n{pb_context}\n\n"
                 "Write a concise, actionable 3-bullet retention plan tailored to this customer."
@@ -151,14 +160,13 @@ class RetentionRAG:
             except Exception:
                 pass
 
-        # Deterministic structured fallback when no API key is configured
         bullets = [
-            f"1. **{m['title']}**: {m['strategy']} *(Expected impact: {m['expected_lift']})*"
-            for m in retrieved_meta
+            f"{idx}. **{m['title']}**: {m['strategy']} *(Expected impact: {m['expected_lift']})*"
+            for idx, m in enumerate(retrieved_meta, 1)
         ]
         plan = (
-            f"**Retention Plan for `{customer_row['customerID']}` "
-            f"(Risk: {customer_row['churn_probability']*100:.1f}%, MRR: ${customer_row['MonthlyCharges']:.2f}/mo)**\n\n"
+            f"**Retention Plan for `{cust_id}` "
+            f"(Churn Risk: {prob*100:.1f}% | MRR: ${mrr:.2f}/mo)**\n\n"
             + "\n".join(bullets)
         )
         return {
