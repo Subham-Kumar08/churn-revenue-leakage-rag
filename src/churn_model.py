@@ -1,0 +1,236 @@
+"""Leak-Free Churn Prediction Pipeline (Logistic Regression vs XGBoost) & Revenue-at-Risk Scoring."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+import duckdb
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from xgboost import XGBClassifier
+
+from src.data_pipeline import DB_PATH, build_churn_warehouse
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+MODEL_PATH = ROOT_DIR / "models" / "churn_pipeline.joblib"
+METRICS_PATH = ROOT_DIR / "models" / "metrics.json"
+
+NUMERIC_FEATURES = [
+    "SeniorCitizen",
+    "tenure",
+    "MonthlyCharges",
+    "TotalCharges",
+    "addon_count",
+    "charge_per_service",
+    "is_auto_pay",
+]
+
+CATEGORICAL_FEATURES = [
+    "gender",
+    "Partner",
+    "Dependents",
+    "PhoneService",
+    "MultipleLines",
+    "InternetService",
+    "OnlineSecurity",
+    "OnlineBackup",
+    "DeviceProtection",
+    "TechSupport",
+    "StreamingTV",
+    "StreamingMovies",
+    "Contract",
+    "PaperlessBilling",
+    "PaymentMethod",
+]
+
+
+def load_telco_df(db_path: Path = DB_PATH) -> pd.DataFrame:
+    if not db_path.exists():
+        build_churn_warehouse(db_path=db_path)
+    con = duckdb.connect(str(db_path), read_only=True)
+    df = con.execute("SELECT * FROM telco_customers").fetchdf()
+    con.close()
+    return df
+
+
+def _build_preprocessor() -> ColumnTransformer:
+    return ColumnTransformer(
+        transformers=[
+            ("num", StandardScaler(), NUMERIC_FEATURES),
+            ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), CATEGORICAL_FEATURES),
+        ]
+    )
+
+
+def _evaluate_binary(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0.5) -> Dict[str, float]:
+    y_pred = (y_prob >= threshold).astype(int)
+    # Top-20% risk recall (capture rate when targeting top 20% highest-risk customers)
+    cutoff_idx = int(np.ceil(0.20 * len(y_prob)))
+    top20_indices = np.argsort(y_prob)[::-1][:cutoff_idx]
+    top20_recall = float(y_true[top20_indices].sum() / max(y_true.sum(), 1))
+
+    return {
+        "roc_auc": round(float(roc_auc_score(y_true, y_prob)), 4),
+        "pr_auc": round(float(average_precision_score(y_true, y_prob)), 4),
+        "f1": round(float(f1_score(y_true, y_pred)), 4),
+        "precision": round(float(precision_score(y_true, y_pred)), 4),
+        "recall": round(float(recall_score(y_true, y_pred)), 4),
+        "top20_pct_recall": round(top20_recall, 4),
+    }
+
+
+def train_and_evaluate(
+    db_path: Path = DB_PATH,
+    model_path: Path = MODEL_PATH,
+    metrics_path: Path = METRICS_PATH,
+) -> Dict[str, Any]:
+    """Train Logistic Regression (baseline) and XGBoost (primary), compare on held-out test set, and save."""
+    df = load_telco_df(db_path)
+    X = df[NUMERIC_FEATURES + CATEGORICAL_FEATURES]
+    y = df["churn_flag"].values
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.20, random_state=42, stratify=y
+    )
+
+    pos_weight = float((y_train == 0).sum() / max((y_train == 1).sum(), 1))
+
+    # 1. Baseline: Logistic Regression
+    lr_pipe = Pipeline(
+        steps=[
+            ("prep", _build_preprocessor()),
+            ("clf", LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42)),
+        ]
+    )
+    lr_pipe.fit(X_train, y_train)
+    lr_probs = lr_pipe.predict_proba(X_test)[:, 1]
+    lr_metrics = _evaluate_binary(y_test, lr_probs)
+
+    # 2. Primary: Regularized XGBoost
+    xgb_pipe = Pipeline(
+        steps=[
+            ("prep", _build_preprocessor()),
+            (
+                "clf",
+                XGBClassifier(
+                    n_estimators=200,
+                    max_depth=3,
+                    learning_rate=0.05,
+                    subsample=0.85,
+                    colsample_bytree=0.85,
+                    scale_pos_weight=pos_weight,
+                    eval_metric="logloss",
+                    random_state=42,
+                ),
+            ),
+        ]
+    )
+    xgb_pipe.fit(X_train, y_train)
+    xgb_probs = xgb_pipe.predict_proba(X_test)[:, 1]
+    xgb_metrics = _evaluate_binary(y_test, xgb_probs)
+
+    # Extract feature importances from XGBoost
+    prep = xgb_pipe.named_steps["prep"]
+    feature_names = prep.get_feature_names_out()
+    importances = xgb_pipe.named_steps["clf"].feature_importances_
+    top_features = (
+        pd.DataFrame({"feature": feature_names, "importance": importances})
+        .sort_values("importance", ascending=False)
+        .head(15)
+        .to_dict(orient="records")
+    )
+    for row in top_features:
+        row["feature"] = row["feature"].replace("num__", "").replace("cat__", "")
+        row["importance"] = round(float(row["importance"]), 4)
+
+    # Select best model by ROC-AUC
+    if xgb_metrics["roc_auc"] >= lr_metrics["roc_auc"]:
+        best_model_name = "XGBoost"
+        best_pipe = xgb_pipe
+        best_probs_test = xgb_probs
+    else:
+        best_model_name = "LogisticRegression"
+        best_pipe = lr_pipe
+        best_probs_test = lr_probs
+
+    # Revenue-at-risk on held-out test set (active/all test customers)
+    test_df = df.iloc[X_test.index].copy()
+    test_df["pred_prob"] = best_probs_test
+    high_risk_test = test_df[test_df["pred_prob"] >= 0.65]
+    test_mrr_at_risk = round(float(high_risk_test["MonthlyCharges"].sum()), 2)
+
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(best_pipe, model_path)
+
+    results = {
+        "best_model": best_model_name,
+        "train_size": int(len(X_train)),
+        "test_size": int(len(X_test)),
+        "churn_base_rate_pct": round(float(100.0 * y.mean()), 2),
+        "logistic_regression": lr_metrics,
+        "xgboost": xgb_metrics,
+        "top_features": top_features,
+        "test_high_risk_customers": int(len(high_risk_test)),
+        "test_high_risk_mrr": test_mrr_at_risk,
+    }
+    metrics_path.write_text(json.dumps(results, indent=2))
+    return results
+
+
+def score_customers(db_path: Path = DB_PATH, model_path: Path = MODEL_PATH) -> pd.DataFrame:
+    """Score all customers and rank by expected monthly revenue at risk."""
+    if not model_path.exists():
+        train_and_evaluate(db_path=db_path, model_path=model_path)
+
+    pipe = joblib.load(model_path)
+    df = load_telco_df(db_path)
+    X = df[NUMERIC_FEATURES + CATEGORICAL_FEATURES]
+    probs = pipe.predict_proba(X)[:, 1]
+
+    scored = df.copy()
+    scored["churn_probability"] = np.round(probs, 4)
+    scored["expected_mrr_at_risk"] = np.round(scored["MonthlyCharges"] * scored["churn_probability"], 2)
+    scored["risk_tier"] = pd.cut(
+        scored["churn_probability"],
+        bins=[-0.01, 0.35, 0.65, 1.01],
+        labels=["Low", "Medium", "High"],
+    ).astype(str)
+    return scored.sort_values("expected_mrr_at_risk", ascending=False)
+
+
+def explain_customer_drivers(row: pd.Series) -> List[str]:
+    """Extract human-readable risk drivers for an individual customer profile."""
+    drivers = []
+    if row["Contract"] == "Month-to-month":
+        drivers.append("Month-to-month contract (no lock-in)")
+    if row["tenure"] <= 6:
+        drivers.append(f"Early tenure ({int(row['tenure'])} months — onboarding danger zone)")
+    elif row["tenure"] <= 12:
+        drivers.append(f"First-year customer ({int(row['tenure'])} months)")
+    if row["InternetService"] == "Fiber optic":
+        drivers.append("Fiber optic subscriber (high price sensitivity)")
+    if row["TechSupport"] == "No":
+        drivers.append("No Tech Support plan")
+    if row["OnlineSecurity"] == "No":
+        drivers.append("No Online Security add-on")
+    if row["PaymentMethod"] == "Electronic check":
+        drivers.append("Electronic check payment (manual billing friction)")
+    if row["MonthlyCharges"] >= 75:
+        drivers.append(f"High monthly bill (${row['MonthlyCharges']:.2f}/mo)")
+    if int(row["addon_count"]) <= 1:
+        drivers.append(f"Low product stickiness ({int(row['addon_count'])} add-on)")
+    return drivers or ["Moderate overall usage/tenure profile"]
+
+
+if __name__ == "__main__":
+    res = train_and_evaluate()
+    print(json.dumps(res, indent=2))
