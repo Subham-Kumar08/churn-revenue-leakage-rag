@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 import tempfile
@@ -80,8 +81,39 @@ with st.sidebar:
     active_metrics = json.loads(METRICS_PATH.read_text())
     dataset_label = "IBM Telco Customer Churn (7,043 records)"
 
+    churn_hist_dir = Path(tempfile.gettempdir()) / "churn_rag_uploads"
+    churn_hist_file = churn_hist_dir / "upload_history.json"
+
+    def _load_churn_history() -> list[dict]:
+        if not churn_hist_file.exists():
+            return []
+        try:
+            items = json.loads(churn_hist_file.read_text())
+            return [h for h in items if Path(h["db_path"]).exists() and Path(h["mdl_path"]).exists()]
+        except Exception:
+            return []
+
+    def _save_churn_history(items: list[dict]) -> None:
+        churn_hist_dir.mkdir(parents=True, exist_ok=True)
+        churn_hist_file.write_text(json.dumps(items[:15], indent=2))
+
     if data_mode == "Upload Your Own CSV / Excel":
         uploaded = st.file_uploader("Upload a churn .csv or .xlsx file", type=["csv", "xlsx"])
+        sample_csv = (
+            "customer_id,plan_tier,tenure_months,monthly_spend,support_tickets,churn\n"
+            "C001,Monthly,2,89.5,4,Yes\nC002,Annual,36,49.0,0,No\n"
+            "C003,Monthly,4,95.0,3,Yes\nC004,Two-Year,48,55.0,1,No\n"
+            "C005,Monthly,1,79.0,5,Yes\nC006,Annual,24,42.0,0,No\n"
+            "C007,Monthly,5,99.0,3,Yes\nC008,Annual,18,52.0,1,No\n"
+            "C009,Monthly,3,84.0,2,Yes\nC010,Two-Year,60,60.0,0,No\n"
+        )
+        st.download_button(
+            "Download Sample Churn CSV",
+            data=sample_csv.encode("utf-8"),
+            file_name="sample_churn_data.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
         if uploaded is not None:
             try:
                 raw_df = parse_uploaded_churn_file(uploaded.getvalue(), uploaded.name)
@@ -101,7 +133,7 @@ with st.sidebar:
                 if st.button("Load & Train Churn Model", type="primary", use_container_width=True) or st.session_state.get("churn_upload_sig") == upload_sig:
                     if st.session_state.get("churn_upload_sig") != upload_sig:
                         with st.spinner("Cleaning data, building DuckDB cohorts & training XGBoost..."):
-                            sess_dir = Path(tempfile.gettempdir()) / "churn_rag_uploads" / uuid.uuid4().hex
+                            sess_dir = churn_hist_dir / uuid.uuid4().hex
                             custom_db = sess_dir / "custom_churn.duckdb"
                             custom_mdl = sess_dir / "custom_model.joblib"
                             custom_met = sess_dir / "custom_metrics.json"
@@ -120,14 +152,51 @@ with st.sidebar:
                             st.session_state["churn_upload_mdl"] = str(custom_mdl)
                             st.session_state["churn_upload_metrics"] = res
                             st.session_state["churn_upload_name"] = uploaded.name
+                            st.session_state["churn_upload_rows"] = len(raw_df)
 
-                    active_db_path = Path(st.session_state["churn_upload_db"])
-                    active_model_path = Path(st.session_state["churn_upload_mdl"])
-                    active_metrics = st.session_state["churn_upload_metrics"]
-                    dataset_label = f"Custom File: {st.session_state['churn_upload_name']} ({len(raw_df):,} rows)"
-                    st.success(f"Model trained! ROC-AUC: {active_metrics['xgboost']['roc_auc']:.3f}")
+                            hist = [h for h in _load_churn_history() if h["filename"] != uploaded.name]
+                            hist.insert(
+                                0,
+                                {
+                                    "filename": uploaded.name,
+                                    "rows": len(raw_df),
+                                    "roc_auc": res["xgboost"]["roc_auc"],
+                                    "db_path": str(custom_db),
+                                    "mdl_path": str(custom_mdl),
+                                    "metrics": res,
+                                    "uploaded_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                },
+                            )
+                            _save_churn_history(hist)
             except Exception as exc:
                 st.error(f"Could not process file: {exc}")
+
+        if st.session_state.get("churn_upload_db") and Path(st.session_state["churn_upload_db"]).exists():
+            active_db_path = Path(st.session_state["churn_upload_db"])
+            active_model_path = Path(st.session_state["churn_upload_mdl"])
+            active_metrics = st.session_state["churn_upload_metrics"]
+            dataset_label = f"Custom File: {st.session_state['churn_upload_name']} ({st.session_state['churn_upload_rows']:,} rows)"
+            st.success(f"Loaded `{st.session_state['churn_upload_name']}` (ROC-AUC: {active_metrics['xgboost']['roc_auc']:.3f})")
+
+        churn_hist = _load_churn_history()
+        with st.expander(f"📜 Upload History ({len(churn_hist)})", expanded=len(churn_hist) > 0):
+            if not churn_hist:
+                st.caption("No uploaded churn files yet.")
+            else:
+                for idx, item in enumerate(churn_hist):
+                    h1, h2 = st.columns([3, 1])
+                    h1.caption(f"**{item['filename']}**\n{item['rows']:,} rows • AUC {item['roc_auc']:.3f} • {item['uploaded_at']}")
+                    if h2.button("Open", key=f"churn_hist_{idx}"):
+                        st.session_state["churn_upload_sig"] = f"hist:{item['db_path']}"
+                        st.session_state["churn_upload_db"] = item["db_path"]
+                        st.session_state["churn_upload_mdl"] = item["mdl_path"]
+                        st.session_state["churn_upload_metrics"] = item["metrics"]
+                        st.session_state["churn_upload_name"] = item["filename"]
+                        st.session_state["churn_upload_rows"] = item["rows"]
+                        st.rerun()
+                if st.button("Clear History", key="clear_churn_hist"):
+                    _save_churn_history([])
+                    st.rerun()
 
     st.divider()
     st.header("2. AI & Model Snapshot")
