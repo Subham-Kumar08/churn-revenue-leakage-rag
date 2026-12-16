@@ -1,29 +1,76 @@
-# Customer Churn & Revenue Leakage Analytics + RAG Retention Playbook
+# Customer Churn & Revenue Leakage Analysis
 
-An end-to-end **Data Analytics + Machine Learning + RAG** decision system built on the real **IBM Telco Customer Churn dataset (7,043 customers)**—with support for **uploading any custom `.csv` or `.xlsx` churn dataset**—to quantify monthly revenue leakage, train leak-free churn models, simulate retention ROI, and generate personalized retention playbooks.
+[![tests](https://github.com/Subham-Kumar08/churn-revenue-leakage-rag/actions/workflows/tests.yml/badge.svg)](https://github.com/Subham-Kumar08/churn-revenue-leakage-rag/actions/workflows/tests.yml)
 
-## Features
-- **Pre-Loaded Real Dataset:** 7,043 real IBM Telco customers cleaned into DuckDB (`11` blank `TotalCharges` records handled).
-- **Bring Your Own Data (CSV / Excel):** Upload any custom churn CSV/XLSX, map columns in the sidebar, and dynamically build DuckDB SQL cohorts + train Logistic Regression vs. XGBoost on your schema.
-- **Interactive Analytics & Export:** Filter by risk tier & segment, download the top-50 high-risk watchlist CSV, and model net savings in the **Retention ROI Simulator**.
-- **AI + RAG Retention Copilot:** Matches customer risk drivers to targeted retention playbooks via TF-IDF + Cosine Similarity and Gemini 2.5 Flash.
+**[Open the live app](https://churn-revenue-leakage-rag-qht26maqgbwd2dhdqxaeiy.streamlit.app/)** · Data: IBM Telco Customer Churn, 7,043 real customers
 
-## Key Business Insights (IBM Telco Dataset)
-- **Total Monthly Revenue Leakage:** **`$139,130.85/month`** (`~$1.67M/year`) across `1,869` churned customers (`26.54%` churn rate).
-- **Contract Concentration:** `Month-to-month` contracts (`42.71%` churn) drive **`86.86%`** (`$120,847.10/mo`) of all monthly revenue leakage.
-- **Early-Tenure Danger Zone:** Customers in `0–6 months` churn at **`52.94%`** (`$49,896.10/mo` lost).
+## The business problem
 
-## Model Performance (80/20 Stratified Split, Leak-Free Sklearn Pipeline)
-| Model | ROC-AUC | PR-AUC | Recall | Top-20% Risk Recall |
+A telecom company loses customers every month, and each lost customer takes their monthly bill with them. The retention team has a limited budget, so it needs to know three things:
+
+1. How much revenue is leaking, and from which customer groups?
+2. Which current customers are most likely to leave next?
+3. Which retention offer fits each of those customers, and is the campaign worth the cost?
+
+## Key findings
+
+- **$139.1K of monthly revenue is lost** to churn (about $1.67M a year), from 1,869 customers who left (26.5% churn rate).
+- **Month-to-month contracts cause 86.9% of the loss.** They churn at 42.7%, compared with 11.3% for one-year and 2.8% for two-year contracts.
+- **The first 6 months are the danger zone:** new customers churn at 52.9% and account for $49.9K of lost monthly revenue.
+- **702 current customers are high risk**, together paying **$53.6K a month**. Almost all of them (99.7%) are on month-to-month contracts, so a contract-upgrade offer is the first campaign to test.
+
+## Churn prediction model
+
+80/20 stratified split. All cleaning and encoding happen inside a scikit-learn Pipeline, so nothing from the test set leaks into training.
+
+| Model | ROC-AUC | PR-AUC | Recall | Churners caught in top 20% of risk scores |
 | :--- | :---: | :---: | :---: | :---: |
-| Logistic Regression (Baseline) | `0.8416` | `0.6326` | `77.81%` | `50.00%` |
-| **XGBoost (Regularized)** | **`0.8468`** | **`0.6648`** | **`79.41%`** | **`51.34%`** |
+| Logistic Regression (baseline) | 0.842 | 0.633 | 77.8% | 50.0% |
+| **XGBoost (regularized)** | **0.847** | **0.666** | **80.2%** | **51.9%** |
 
-## Quick Start
-```powershell
-cd churn-rag-analytics
-.\.venv\Scripts\python.exe src\data_pipeline.py
-.\.venv\Scripts\python.exe -m src.churn_model
-.\.venv\Scripts\pytest.exe -v
-.\.venv\Scripts\streamlit.exe run app.py
+In plain words: if the team calls only the 20% of customers with the highest risk scores, it reaches about half of everyone who would have left.
+
+Exact decimals can move slightly between XGBoost versions. These were produced with XGBoost 3.4 and scikit-learn 1.10.
+
+## What the app does
+
+- **Revenue leakage:** SQL cohort queries in DuckDB (CTEs and window functions) by contract type, tenure and services.
+- **Watchlist:** current customers ranked by expected monthly revenue at risk (bill × churn probability), with CSV download. Customers who already left are excluded, because they can't be saved.
+- **Retention playbooks:** matches each customer's risk drivers (for example "no tech support", "early tenure") to the best retention offers, with an optional Gemini-written action plan.
+- **ROI simulator:** choose how many high-risk customers to contact, the expected save rate and the discount, and see the net yearly impact.
+- **Your own data:** upload any churn CSV or Excel file, map the columns, and the app builds the same analysis and trains both models on it. Uploads stay private to your own browser session.
+
+## Run it locally
+
+```bash
+git clone https://github.com/Subham-Kumar08/churn-revenue-leakage-rag.git
+cd churn-revenue-leakage-rag
+python -m venv .venv
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+
+streamlit run app.py        # open the app (trains the models on first run)
+pytest -v                   # run the 6 tests
+python -m src.churn_model   # retrain and print the model metrics
 ```
+
+The cleaned database (`data/churn.duckdb`) is included. To rebuild it from the raw IBM file, run `python src/data_pipeline.py`.
+
+## Project structure
+
+```text
+app.py                  Streamlit app
+src/data_pipeline.py    Cleaning, feature engineering and SQL cohort queries
+src/churn_model.py      Model training, scoring and risk drivers
+src/retention_rag.py    Retention playbook matching
+tests/                  End-to-end tests, including checks that the numbers above match the code
+```
+
+## Limitations and next steps
+
+- The dataset is a single snapshot, so the model can't be tested on "future" months. A time-based split would be a stronger test.
+- The expected lift of each retention offer is an assumption, not measured. A real campaign would need an A/B test.
+
+## Tech stack
+
+Python, Pandas, DuckDB, SQL, scikit-learn, XGBoost, Google Gemini API, Streamlit, Plotly, Pytest

@@ -1,10 +1,12 @@
 """Automated tests for Project 2: IBM Telco + Custom Upload ETL, DuckDB cohorts, ML model, and RAG."""
 
 import io
+
+import duckdb
 import pandas as pd
 import pytest
 
-from src.churn_model import explain_customer_drivers, score_customers, train_and_evaluate
+from src.churn_model import active_customers, explain_customer_drivers, score_customers, train_and_evaluate
 from src.data_pipeline import (
     DB_PATH,
     build_churn_warehouse,
@@ -17,9 +19,32 @@ from src.retention_rag import RetentionRAG
 
 @pytest.fixture(scope="session", autouse=True)
 def setup_project():
-    audit = build_churn_warehouse(db_path=DB_PATH)
-    assert audit["total_customers"] == 7043
-    assert audit["blank_total_charges_imputed"] == 11
+    # Use the committed warehouse when it exists, so tests run offline and in CI;
+    # rebuild from the IBM download only when it is missing.
+    if not DB_PATH.exists():
+        build_churn_warehouse(db_path=DB_PATH)
+    con = duckdb.connect(str(DB_PATH), read_only=True)
+    total, blank_charges = con.execute(
+        "SELECT COUNT(*), SUM(CASE WHEN TotalCharges = 0 THEN 1 ELSE 0 END) FROM telco_customers"
+    ).fetchone()
+    con.close()
+    assert total == 7043
+    assert blank_charges == 11  # the 11 blank TotalCharges values imputed as 0
+
+
+def test_leakage_numbers_match_readme():
+    cohorts = run_cohort_sql_queries(DB_PATH)
+    by_contract = cohorts["by_contract"].set_index("contract_type")
+    assert round(by_contract["mrr_lost"].sum(), 2) == 139130.85
+    assert by_contract.loc["Month-to-month", "pct_of_total_leakage"] == 86.86
+    assert by_contract.loc["Month-to-month", "churn_rate_pct"] == 42.71
+
+
+def test_watchlist_excludes_customers_who_already_left(tmp_path):
+    scored = score_customers(DB_PATH, model_path=tmp_path / "m.joblib")
+    watchlist = active_customers(scored).head(50)
+    assert len(watchlist) == 50
+    assert (watchlist["churn_flag"] == 0).all()
 
 
 def test_sql_cohorts_sum_to_100_percent():

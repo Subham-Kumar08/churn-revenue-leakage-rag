@@ -234,6 +234,11 @@ def score_customers(db_path: Path = DB_PATH, model_path: Path = MODEL_PATH) -> p
     return scored.sort_values("expected_mrr_at_risk", ascending=False)
 
 
+def active_customers(scored: pd.DataFrame) -> pd.DataFrame:
+    """Customers who have not churned yet: the only ones a retention campaign can still save."""
+    return scored[scored["churn_flag"] == 0]
+
+
 def explain_customer_drivers(row: pd.Series, top_features: List[dict] | None = None) -> List[str]:
     """Extract human-readable risk drivers for IBM Telco or any custom uploaded dataset."""
     drivers = []
