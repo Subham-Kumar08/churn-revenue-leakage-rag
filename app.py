@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 from src.churn_model import (
     METRICS_PATH,
     MODEL_PATH,
+    active_customers,
     explain_customer_drivers,
     score_customers,
     train_and_evaluate,
@@ -82,20 +83,14 @@ with st.sidebar:
     dataset_label = "IBM Telco Customer Churn (7,043 records)"
 
     churn_hist_dir = Path(tempfile.gettempdir()) / "churn_rag_uploads"
-    churn_hist_file = churn_hist_dir / "upload_history.json"
 
+    # Upload history lives in this visitor's own session, so visitors never see each other's files.
     def _load_churn_history() -> list[dict]:
-        if not churn_hist_file.exists():
-            return []
-        try:
-            items = json.loads(churn_hist_file.read_text())
-            return [h for h in items if Path(h["db_path"]).exists() and Path(h["mdl_path"]).exists()]
-        except Exception:
-            return []
+        items = st.session_state.get("churn_upload_history", [])
+        return [h for h in items if Path(h["db_path"]).exists() and Path(h["mdl_path"]).exists()]
 
     def _save_churn_history(items: list[dict]) -> None:
-        churn_hist_dir.mkdir(parents=True, exist_ok=True)
-        churn_hist_file.write_text(json.dumps(items[:15], indent=2))
+        st.session_state["churn_upload_history"] = items[:15]
 
     if data_mode == "Upload Your Own CSV / Excel":
         uploaded = st.file_uploader("Upload a churn .csv or .xlsx file", type=["csv", "xlsx"])
@@ -235,18 +230,22 @@ if filtered_df.empty:
     st.warning("No customers match your current filter selection. Showing full dataset instead.")
     filtered_df = scored_df
 
+# Customers who already churned cannot be saved, so every "who should we contact" view
+# (watchlist, playbooks, ROI simulator) uses active customers only.
+active_df = active_customers(filtered_df)
+
 # Top Executive KPI Row
 total_cust = len(filtered_df)
 churn_rate = filtered_df["churn_flag"].mean() * 100
 mrr_lost = filtered_df.loc[filtered_df["churn_flag"] == 1, "MonthlyCharges"].sum()
-high_risk_cnt = int((filtered_df["risk_tier"] == "High").sum())
-high_risk_mrr = filtered_df.loc[filtered_df["risk_tier"] == "High", "MonthlyCharges"].sum()
+high_risk_cnt = int((active_df["risk_tier"] == "High").sum())
+high_risk_mrr = active_df.loc[active_df["risk_tier"] == "High", "MonthlyCharges"].sum()
 
 k1, k2, k3, k4 = st.columns(4)
 k1.metric("Customers in View", f"{total_cust:,}")
 k2.metric("Observed Churn Rate", f"{churn_rate:.2f}%")
 k3.metric("Monthly Revenue Lost", f"${mrr_lost:,.0f}", f"${mrr_lost*12:,.0f}/yr annualized", delta_color="inverse")
-k4.metric("High-Risk Accounts", f"{high_risk_cnt:,}", f"${high_risk_mrr:,.0f}/mo at risk", delta_color="off")
+k4.metric("High-Risk Active Accounts", f"{high_risk_cnt:,}", f"${high_risk_mrr:,.0f}/mo at risk", delta_color="off")
 
 tab1, tab2, tab3, tab4 = st.tabs(
     [
@@ -335,9 +334,9 @@ with tab2:
         )
         st.plotly_chart(fig_feat, use_container_width=True)
 
-    st.subheader("Prioritized High-Risk Customer Watchlist")
+    st.subheader("Prioritized High-Risk Customer Watchlist (Active Customers Only)")
     default_cols = [c for c in ["customerID", "segment_group", "tenure", "MonthlyCharges", "churn_probability", "expected_mrr_at_risk", "risk_tier"] if c in filtered_df.columns]
-    watchlist = filtered_df.head(50)
+    watchlist = active_df.head(50)
     st.dataframe(watchlist[default_cols], use_container_width=True)
 
     csv_export = watchlist[default_cols].to_csv(index=False).encode("utf-8")
@@ -350,9 +349,9 @@ with tab2:
 
 with tab3:
     st.subheader("Personalized RAG Retention Playbook Generator")
-    high_risk_pool = filtered_df[filtered_df["risk_tier"] == "High"].head(50)
+    high_risk_pool = active_df[active_df["risk_tier"] == "High"].head(50)
     if high_risk_pool.empty:
-        high_risk_pool = filtered_df.head(50)
+        high_risk_pool = active_df.head(50)
 
     selected_id = st.selectbox("Select a High-Risk Customer:", high_risk_pool["customerID"].tolist())
     cust_row = high_risk_pool[high_risk_pool["customerID"] == selected_id].iloc[0]
@@ -386,7 +385,7 @@ with tab4:
     save_rate = s2.slider("Expected Offer Save Rate (%)", min_value=5, max_value=50, value=20, step=5)
     discount_pct = s3.slider("Retention Offer Discount (% of MRR)", min_value=5, max_value=30, value=15, step=5)
 
-    at_risk_pool = filtered_df[filtered_df["risk_tier"] == "High"]
+    at_risk_pool = active_df[active_df["risk_tier"] == "High"]
     n_targeted = int(len(at_risk_pool) * (target_pct / 100.0))
     targeted_mrr = float(at_risk_pool.head(max(n_targeted, 1))["MonthlyCharges"].sum()) if n_targeted > 0 else 0.0
 
